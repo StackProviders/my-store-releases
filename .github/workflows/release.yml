@@ -1,0 +1,483 @@
+name: Release
+
+# Builds My Store from its private source repo and publishes it here. It runs
+# in this repo because a public one gets the larger machines (4 CPUs, 16 GB)
+# and free minutes. The logs of a run are public too, so nothing here may print
+# source code: tests that pass are not listed, and no build is kept as an
+# artifact.
+#
+# Only people who can write to this repo can start it:
+#
+#   gh workflow run release.yml --repo StackProviders/my-store-releases -f notes="- What changed"
+#
+# or -f dry_run=true -f notes=- to build and verify without publishing.
+# There is no pull_request trigger, so a fork never sees a secret.
+#
+# Phones get the release once the tests and the Android build, which run side
+# by side, are both done; the Windows installer is added to it afterwards.
+#
+# Secrets (tool/release_secrets.dart in the source repo sets them):
+#   ANDROID_KEYSTORE_BASE64  the upload keystore (.jks), base64
+#   ANDROID_STORE_PASSWORD   keystore password
+#   ANDROID_KEY_PASSWORD     key password
+#   ANDROID_KEY_ALIAS        key alias (optional, defaults to "upload")
+#   ENV_PROD_JSON            contents of env/prod.json
+#   SOURCE_REPO_TOKEN        fine-grained token: Contents, read-only, on the
+#                            source repo alone
+
+on:
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: Release notes (Markdown, shown in the app's update sheet)
+        required: true
+      update_type:
+        description: "How hard to push it. normal = a banner shops can put off. important = everyone on an older version must update before using the app again. auto = important for a new major version (3.0.0), normal otherwise."
+        type: choice
+        options: [auto, normal, important]
+        default: auto
+      min_supported_version:
+        description: Force everyone below this version to update (x.y.z). Overrides update_type. Empty = this version when important, else keep the last release's.
+        required: false
+      notify:
+        description: Send every phone on an older version a notification that this one is out (09:00-21:00 Dhaka time)
+        type: boolean
+        default: true
+      notice_bn:
+        description: "What is new, in one Bangla line for that notification. Empty = a general sentence."
+        required: false
+      notice_en:
+        description: The same line in English, for phones set to English
+        required: false
+      ref:
+        description: Branch or commit of the source. Only a commit on main can be published; a dry run takes any.
+        default: main
+      dry_run:
+        description: Build and verify only, don't publish
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: StackProviders/store-management-app
+  FLUTTER_VERSION: 3.47.7
+
+jobs:
+  # What is released, settled once, so that every job below builds one commit.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      version: ${{ steps.meta.outputs.version }}
+      build: ${{ steps.meta.outputs.build }}
+      label: ${{ steps.meta.outputs.label }}
+      tag: ${{ steps.meta.outputs.tag }}
+      min: ${{ steps.meta.outputs.min }}
+    steps:
+      - name: Secrets are there
+        env:
+          HAS_SOURCE: ${{ secrets.SOURCE_REPO_TOKEN != '' }}
+          HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_STORE_PASSWORD != '' && secrets.ANDROID_KEY_PASSWORD != '' }}
+          HAS_ENV: ${{ secrets.ENV_PROD_JSON != '' }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$HAS_SOURCE" = true ] || fail 'SOURCE_REPO_TOKEN is missing: the source repo is private'
+          [ "$HAS_KEYSTORE" = true ] || fail 'Signing secrets are missing: without them the APK could never update installed copies'
+          [ "$HAS_ENV" = true ] || fail 'ENV_PROD_JSON secret is missing'
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Version, update type and notes
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MIN_SUPPORTED: ${{ inputs.min_supported_version }}
+          UPDATE_TYPE: ${{ inputs.update_type }}
+          NOTICE_BN: ${{ inputs.notice_bn }}
+          NOTICE_EN: ${{ inputs.notice_en }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
+          [ "$GITHUB_REF" = refs/heads/main ] || [ "$DRY_RUN" = true ] || fail "Release from this repo's main (this run is on $GITHUB_REF)"
+          sha=$(git rev-parse HEAD)
+          [ "$DRY_RUN" = true ] || git merge-base --is-ancestor "$sha" refs/remotes/origin/main ||
+            fail "${sha:0:8} is not on the source repo's main"
+
+          line=$(grep -E '^version:' pubspec.yaml | tr -d '\r')
+          [[ "$line" =~ ^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)[[:space:]]*$ ]] || fail 'pubspec.yaml version must look like 1.2.3+45'
+          version=${BASH_REMATCH[1]}
+          build=${BASH_REMATCH[2]}
+          tag="v$version"
+
+          previous_body=''
+          previous_version=''
+          if latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" 2>/dev/null); then
+            previous_body=$(jq -r .body <<<"$latest")
+            previous_version=$(jq -r .tag_name <<<"$latest" | sed -E 's/^v//; s/\+.*$//')
+          fi
+          # A dry run may build the version that is already out.
+          if [ "$DRY_RUN" != true ]; then
+            highest=$(printf '%s\n%s\n' "$previous_version" "$version" | sort -V | tail -1)
+            if [ "$version" = "$previous_version" ] || [ "$highest" != "$version" ]; then
+              fail "pubspec version $version must be higher than the latest release ($previous_version)"
+            fi
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+              fail "Tag $tag already exists here: bump the version in pubspec.yaml"
+            fi
+            existing=$(git rev-parse -q --verify "refs/tags/$tag^{commit}" || true)
+            [ -z "$existing" ] || [ "$existing" = "$sha" ] ||
+              fail "Tag $tag already marks ${existing:0:8} in the source repo: bump the version in pubspec.yaml"
+          fi
+
+          # How hard the update is pushed (README "Publishing an update" in the
+          # source repo). important: every older app must update before it can
+          # be used again. normal: a banner the shop can put off.
+          kind="${UPDATE_TYPE:-auto}"
+          case "$kind" in
+            auto)
+              kind=normal
+              if [ -n "$previous_version" ] && [ "${version%%.*}" -gt "${previous_version%%.*}" ]; then kind=important; fi
+              ;;
+            normal | important) ;;
+            *) fail "update_type must be auto, normal or important (got $kind)" ;;
+          esac
+
+          # An explicit minimum wins; an important update raises it to this
+          # version; otherwise the last release's carries over.
+          min="$MIN_SUPPORTED"
+          if [ -z "$min" ] && [ "$kind" = important ]; then min="$version"; fi
+          if [ -z "$min" ] && [[ "$previous_body" =~ app-release:[[:space:]]*(\{[^}]*\}) ]]; then
+            min=$(jq -r '.minSupportedVersion // empty' <<<"${BASH_REMATCH[1]}")
+          fi
+          if [ -n "$min" ]; then
+            [[ "$min" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'min_supported_version must look like 1.2.0'
+            [ "$(printf '%s\n%s\n' "$min" "$version" | sort -V | tail -1)" = "$version" ] || fail "min_supported_version can't be above the version being released ($version)"
+          fi
+
+          # The notices are read back by the server, and by the next release
+          # with a pattern that stops at the first "}" (above).
+          case "$NOTICE_BN$NOTICE_EN" in *'}'* | *'-->'*) fail 'notice_bn and notice_en can not contain "}" or "-->"' ;; esac
+
+          {
+            echo "sha=$sha"
+            echo "version=$version"
+            echo "build=$build"
+            echo "label=$version+$build"
+            echo "tag=$tag"
+            echo "min=$min"
+          } >> "$GITHUB_OUTPUT"
+          echo "My Store $version+$build from ${sha:0:8}, $kind update${min:+, minimum supported $min}"
+
+  test:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.plan.outputs.sha }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Test
+        run: flutter test --reporter failures-only
+
+  android:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    outputs:
+      assets: ${{ steps.draft.outputs.assets }}
+    env:
+      LABEL: ${{ needs.plan.outputs.label }}
+      # SHA-256 of the upload certificate (CN=My Store). An APK signed with any
+      # other key can't update installed copies, so it is never published.
+      EXPECTED_CERT_SHA256: cdae7d0dfbedfe64b64b91b118723db81ffa6f33af67abe0a5df8a4aa5d4faca
+      ABIS: arm64-v8a armeabi-v7a x86_64
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.plan.outputs.sha }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          persist-credentials: false
+
+      # The Android build (3 ABIs) outgrew the runner's free disk ("No space
+      # left on device"); drop preinstalled toolchains it never uses.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/share/swift /opt/ghc /usr/local/.ghcup /usr/local/share/boost /usr/local/lib/node_modules /opt/hostedtoolcache/CodeQL /opt/microsoft /opt/google/chrome
+          sudo docker image prune --all --force > /dev/null 2>&1 || true
+          df -h /
+
+      # With the project's 8 GB Gradle heap (sized for dev PCs) the build
+      # outgrew the runner's memory and the runner died. Size Gradle and Kotlin
+      # to the machine (~/.gradle overrides the project file) and add swap.
+      - name: Memory for the release build
+        run: |
+          echo "CPUs: $(nproc)"
+          sudo fallocate -l 8G /swap-release
+          sudo chmod 600 /swap-release
+          sudo mkswap /swap-release > /dev/null
+          sudo swapon /swap-release
+          mkdir -p ~/.gradle
+          {
+            echo 'org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m -XX:+HeapDumpOnOutOfMemoryError'
+            echo 'kotlin.daemon.jvmargs=-Xmx1g'
+            echo 'org.gradle.workers.max=2'
+          } >> ~/.gradle/gradle.properties
+          free -h
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Dependencies
+        run: flutter pub get
+
+      - name: Signing key and production config
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ENV_PROD_JSON: ${{ secrets.ENV_PROD_JSON }}
+        run: |
+          set -euo pipefail
+          # Secrets piped in from PowerShell end with CR/LF; drop it.
+          chomp() { local value="$1"; value="${value%$'\n'}"; printf '%s' "${value%$'\r'}"; }
+          keystore="$RUNNER_TEMP/upload-keystore.jks"
+          printf '%s' "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 --decode > "$keystore"
+          alias=$(chomp "${KEY_ALIAS:-upload}")
+          {
+            echo "storeFile=$keystore"
+            echo "storePassword=$(chomp "$STORE_PASSWORD")"
+            echo "keyAlias=${alias:-upload}"
+            echo "keyPassword=$(chomp "$KEY_PASSWORD")"
+          } > android/key.properties
+          printf '%s' "$ENV_PROD_JSON" > env/prod.json
+          jq -e . env/prod.json > /dev/null 2>&1 || { echo '::error::ENV_PROD_JSON is not valid JSON'; exit 1; }
+          # Must be the WEB OAuth client (pinned in tool/release.ps1); the Android
+          # client's ID fails sign-in with "[28444] Developer console is not set up correctly".
+          [ "$(jq -r '.GOOGLE_SERVER_CLIENT_ID // ""' env/prod.json)" = 959617281729-qle3i4o02mea6kdu6ps0u9imqvvdhu1q.apps.googleusercontent.com ] ||
+            { echo '::error::GOOGLE_SERVER_CLIENT_ID in ENV_PROD_JSON is not the web OAuth client'; exit 1; }
+          # Push needs all four, and the app turns it off silently when any one
+          # is missing, so a release without them fails here instead.
+          missing=()
+          for key in FIREBASE_API_KEY FIREBASE_APP_ID FIREBASE_PROJECT_ID FIREBASE_SENDER_ID; do
+            [ -n "$(jq -r --arg k "$key" '.[$k] // ""' env/prod.json)" ] || missing+=("$key")
+          done
+          [ ${#missing[@]} -eq 0 ] ||
+            { echo "::error::ENV_PROD_JSON is missing ${missing[*]}: this build would ship with push off"; exit 1; }
+          # And it must be the server's own Firebase project, or every send is
+          # accepted and none is delivered.
+          [ "$(jq -r '.FIREBASE_PROJECT_ID // ""' env/prod.json)" = store-management-39a8e ] ||
+            { echo "::error::FIREBASE_PROJECT_ID in ENV_PROD_JSON is not the server's Firebase project"; exit 1; }
+
+      - name: Build APKs
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          symbols="build/symbols/android/$LABEL"
+          common=(--release --dart-define-from-file=env/prod.json --obfuscate "--split-debug-info=$symbols")
+          flutter build apk --split-per-abi "${common[@]}"
+          for abi in $ABIS; do
+            cp "build/app/outputs/flutter-apk/app-$abi-release.apk" "dist/my-store-$LABEL-$abi.apk"
+          done
+          flutter build apk "${common[@]}"
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/my-store-$LABEL-universal.apk"
+          (cd "$symbols" && zip -qr "$GITHUB_WORKSPACE/dist/my-store-$LABEL-symbols.zip" .)
+
+      # Checked before anything leaves the runner: an APK signed with the
+      # wrong key, or carrying the wrong versionCode, must never reach a
+      # release, not even a draft.
+      - name: Verify signatures and version codes
+        env:
+          BUILD: ${{ needs.plan.outputs.build }}
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          badging() { if [ -x "$tools/aapt" ]; then "$tools/aapt" dump badging "$1"; else "$tools/aapt2" dump badging "$1"; fi; }
+          for apk in dist/*.apk; do
+            certs=$("$tools/apksigner" verify --print-certs "$apk" 2>&1)
+            # Every signer's certificate SHA-256, whatever the wording of the
+            # line. All must be the upload key.
+            digests=$({ grep -i 'sha-256' <<<"$certs" || true; } | sed -E 's/([0-9a-fA-F]{2}):/\1/g' | grep -oiE '[0-9a-f]{64}' | tr 'A-F' 'a-f' | sort -u)
+            if [ "$digests" != "$EXPECTED_CERT_SHA256" ]; then
+              echo "::error::$apk is not signed with the upload key only (found: ${digests:-no SHA-256 digest})"
+              exit 1
+            fi
+            code=$(badging "$apk" | sed -nE "s/.*versionCode='([0-9]+)'.*/\1/p" | head -1)
+            [ "$code" = "$BUILD" ] || { echo "::error::$apk has versionCode $code, expected $BUILD"; exit 1; }
+            echo "ok  $(basename "$apk")  ($(du -m "$apk" | cut -f1) MB, signer ${digests:0:16}…)"
+          done
+
+      # A draft is invisible until `publish` flips it.
+      - name: Upload to a draft release
+        id: draft
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          BUILD: ${{ needs.plan.outputs.build }}
+          MIN: ${{ needs.plan.outputs.min }}
+          NOTES: ${{ inputs.notes }}
+          NOTIFY: ${{ inputs.notify }}
+          NOTICE_BN: ${{ inputs.notice_bn }}
+          NOTICE_EN: ${{ inputs.notice_en }}
+        run: |
+          set -euo pipefail
+          # Put together here and not in `plan`: GitHub drops a job output that
+          # holds a piece of a secret, and every line of ENV_PROD_JSON is one,
+          # its "{" too.
+          meta=$(jq -nc --arg version "$VERSION" --argjson build "$BUILD" --arg min "$MIN" --argjson notify "${NOTIFY:-true}" --arg bn "$NOTICE_BN" --arg en "$NOTICE_EN" \
+            '{version: $version, buildNumber: $build, minSupportedVersion: (if $min == "" then null else $min end), notify: $notify} + (if $bn == "" then {} else {noticeBn: $bn} end) + (if $en == "" then {} else {noticeEn: $en} end)')
+          printf '%s\n\n<!-- app-release: %s -->\n' "$NOTES" "$meta" > "$RUNNER_TEMP/notes.md"
+          # A run that died after this step leaves a draft behind. Clear it, or
+          # a retry would add a second one. A published release is never touched.
+          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" = true ]; then
+            echo "Removing the draft $TAG left by an earlier run."
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "My Store $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" --draft dist/*.apk dist/*.zip
+          count=$(ls dist/*.apk dist/*.zip | wc -l)
+          echo "assets=$count" >> "$GITHUB_OUTPUT"
+          echo "Draft $TAG holds $count builds, waiting on the tests."
+
+  publish:
+    needs: [plan, test, android]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - name: Publish
+        env:
+          EXPECTED_ASSETS: ${{ needs.android.outputs.assets }}
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # GitHub must report every build fully uploaded before the release
+          # goes live.
+          assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets)
+          count=$(jq -r '[.assets[] | select((.name | endswith(".apk")) or (.name | endswith(".zip")))] | length' <<<"$assets")
+          if [ "$count" != "$EXPECTED_ASSETS" ]; then
+            echo "::error::draft $TAG holds $count builds, expected $EXPECTED_ASSETS; left unpublished"
+            exit 1
+          fi
+          pending=$(jq -r '[.assets[] | select(.state != "uploaded") | .name] | join(", ")' <<<"$assets")
+          if [ -n "$pending" ]; then
+            echo "::error::incomplete on GitHub: $pending; the draft release $TAG was left unpublished"
+            exit 1
+          fi
+
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          live=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          [ "$live" = "$TAG" ] || { echo "::error::GitHub's latest release is $live, not $TAG"; exit 1; }
+          echo "Published My Store $TAG. Still to do in the source repo: tag $SHA as $TAG."
+
+  # After Android is live, so a Windows problem never holds the phones back.
+  windows:
+    needs: [plan, publish]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (inputs.dry_run || needs.publish.result == 'success') }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.plan.outputs.sha }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Dependencies
+        run: flutter pub get
+
+      - name: Production config
+        shell: bash
+        env:
+          ENV_PROD_JSON: ${{ secrets.ENV_PROD_JSON }}
+        run: printf '%s' "$ENV_PROD_JSON" > env/prod.json
+
+      - name: Build
+        run: flutter build windows --release --dart-define-from-file=env/prod.json
+
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+
+      - name: Package
+        shell: pwsh
+        run: >-
+          ./tool/package_windows.ps1
+          -Output "my-store-${{ needs.plan.outputs.label }}-windows-x64.zip"
+          -Installer "my-store-${{ needs.plan.outputs.label }}-windows-x64-setup.exe"
+
+      - name: Add to the release
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for file in my-store-*-windows-x64-setup.exe my-store-*-windows-x64.zip; do
+            gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY" --clobber
+            size=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq ".assets[] | select(.name == \"$file\") | .size")
+            [ "$size" = "$(stat -c %s "$file")" ] || { echo "::error::$file is missing or incomplete on the release"; exit 1; }
+            echo "Added $file to $TAG"
+          done
+          echo "The web Download page offers the installer now."
