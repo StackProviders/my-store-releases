@@ -23,5 +23,5 @@ copy when both are signed with the same key, so always take APKs from here.
 
 ## Source
 
-The app's source is in a separate private repository. This repo only hosts the
-release files, so there is nothing to build here.
+The app's source is in a separate private repository. This repo hosts the release
+files and the workflow that builds and publishes them.
