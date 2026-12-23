@@ -340,7 +340,9 @@ jobs:
   # What such a run leaves behind goes with a later release (source repo).
   clean:
     needs: [test, android, windows]
-    if: ${{ needs.test.result == 'success' && needs.android.result == 'success' && needs.windows.result == 'success' }}
+    # Without a word about the run itself, a job is skipped when one far before it
+    # was: publishing, in a dry run.
+    if: ${{ !cancelled() && needs.test.result == 'success' && needs.android.result == 'success' && needs.windows.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
